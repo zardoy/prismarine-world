@@ -169,6 +169,8 @@ class RaycastIterator {
         face = this.stepZ > 0 ? BlockFace.NORTH : BlockFace.SOUTH
       }
       if (tzmax < tmax) tmax = tzmax
+      // the box is behind the ray start (a ladder behind the eye in the eye's own cell); a ray starting inside a box still hits it
+      if (tmax < 0) continue
 
       if (tmin < t) {
         t = tmin

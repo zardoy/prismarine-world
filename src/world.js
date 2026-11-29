@@ -59,7 +59,8 @@ class World extends EventEmitter {
 
   async raycast (from, direction, range, matcher = null) {
     const iter = new RaycastIterator(from, direction, range)
-    let pos = from
+    // start with the block the ray starts in (its corner: the shapes are translated by the block position)
+    let pos = from.floored()
     while (pos) {
       const position = new Vec3(pos.x, pos.y, pos.z)
       const block = await this.getBlock(position)
