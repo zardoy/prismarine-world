@@ -2,7 +2,6 @@ const { Vec3 } = require('vec3')
 const { EventEmitter } = require('events')
 const { RaycastIterator } = require('./iterators')
 const WorldSync = require('./worldsync')
-const { once } = require('events')
 
 function columnKeyXZ (chunkX, chunkZ) {
   return chunkX + ',' + chunkZ
@@ -16,7 +15,9 @@ class World extends EventEmitter {
   constructor (chunkGenerator, storageProvider = null, savingInterval = 1000) {
     super()
     this.savingQueue = new Map()
+    this.savingColumns = new Set() // keys of the columns being written right now
     this.unloadQueue = new Map()
+    this.loadingColumns = new Map()
     this.finishedSaving = Promise.resolve()
     this.currentlySaving = false // semaphore for saving
     this.columns = {}
@@ -87,19 +88,28 @@ class World extends EventEmitter {
     const key = columnKeyXZ(chunkX, chunkZ)
 
     if (!this.columns[key]) {
-      let chunk = null
-      if (this.storageProvider != null) {
-        const data = await this.storageProvider.load(chunkX, chunkZ)
-        if (data != null) { chunk = data }
+      // one load per column: the second of two loads would replace the first chunk and the blocks changed in it
+      if (!this.loadingColumns.has(key)) {
+        this.loadingColumns.set(key, this._loadColumn(key, chunkX, chunkZ).finally(() => this.loadingColumns.delete(key)))
       }
-      const loaded = chunk != null
-      if (!loaded && this.chunkGenerator) {
-        chunk = await this.chunkGenerator(chunkX, chunkZ)
-      }
-      if (chunk != null) { await this.setColumn(chunkX, chunkZ, chunk, !loaded) }
+      await this.loadingColumns.get(key)
     }
 
     return this.columns[key]
+  }
+
+  async _loadColumn (key, chunkX, chunkZ) {
+    let chunk = null
+    if (this.storageProvider != null) {
+      const data = await this.storageProvider.load(chunkX, chunkZ)
+      if (data != null) { chunk = data }
+    }
+    const loaded = chunk != null
+    if (!loaded && this.chunkGenerator) {
+      chunk = await this.chunkGenerator(chunkX, chunkZ)
+    }
+    // setColumn may have been called in the meantime
+    if (chunk != null && !this.columns[key]) { this.setLoadedColumn(chunkX, chunkZ, chunk, !loaded) }
   }
 
   _emitBlockUpdate (oldBlock, newBlock, position) {
@@ -126,7 +136,7 @@ class World extends EventEmitter {
 
   unloadColumn (chunkX, chunkZ) {
     const key = columnKeyXZ(chunkX, chunkZ)
-    if (this.storageProvider && this.savingQueue.has(key)) {
+    if (this.storageProvider && (this.savingQueue.has(key) || this.savingColumns.has(key))) {
       this.unloadQueue.set(key, { chunkX, chunkZ })
     } else {
       this.forceUnloadColumn(key, chunkX, chunkZ)
@@ -142,41 +152,55 @@ class World extends EventEmitter {
     this.emit('chunkColumnUnload', columnCorner)
   }
 
+  /** Writes the changed columns. Rejects if one could not be written, that one is tried again with the next save. */
   async saveNow () {
+    // one save after the other, so an older state of a column can never be written over a newer one
+    const saving = this.finishedSaving.then(() => this._saveQueue())
+    this.finishedSaving = saving.catch(() => {})
+    return saving
+  }
+
+  async _saveQueue () {
     if (this.savingQueue.size === 0) {
       return
     }
     // We could set a limit on the number of chunks to save at each
     // interval. The set structure is maintaining the order of insertion
-    for (const [key, { chunkX, chunkZ }] of this.savingQueue.entries()) {
-      this.finishedSaving = Promise.all([this.finishedSaving,
-        this.storageProvider.save(chunkX, chunkZ, this.columns[key])
-      ])
-    }
-    await this.finishedSaving
+    const queue = [...this.savingQueue.entries()]
+    // emptied before writing: a change made during the write is queued again for the next save
     this.savingQueue.clear()
-    for (const [key, { chunkX, chunkZ }] of this.unloadQueue.entries()) {
-      this.forceUnloadColumn(key, chunkX, chunkZ)
-    }
+    this.savingColumns = new Set(queue.map(([key]) => key))
+    const results = await Promise.allSettled(queue.map(async ([key, { chunkX, chunkZ }]) => {
+      if (this.columns[key]) await this.storageProvider.save(chunkX, chunkZ, this.columns[key])
+    }))
+    this.savingColumns.clear()
+    results.forEach(({ status }, i) => {
+      const [key, { chunkX, chunkZ }] = queue[i]
+      if (status === 'rejected') this.queueSaving(chunkX, chunkZ)
+      if (this.unloadQueue.has(key) && !this.savingQueue.has(key)) this.forceUnloadColumn(key, chunkX, chunkZ)
+    })
     this.emit('doneSaving')
+    const failed = results.find(({ status }) => status === 'rejected')
+    if (failed) throw failed.reason
   }
 
   startSaving () {
     this.savingInt = setInterval(async () => {
       if (this.currentlySaving === false) {
         this.currentlySaving = true
-        await this.saveNow()
-        this.currentlySaving = false
+        try {
+          await this.saveNow()
+        } catch (err) {
+          console.error('Could not save all chunks, trying again with the next save', err)
+        } finally {
+          this.currentlySaving = false
+        }
       }
     }, this.savingInterval)
   }
 
   async waitSaving () {
     await this.saveNow()
-    if (this.savingQueue.size > 0) {
-      await once(this, 'doneSaving')
-    }
-    await this.finishedSaving
   }
 
   stopSaving () {
