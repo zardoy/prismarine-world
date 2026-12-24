@@ -201,6 +201,8 @@ class World extends EventEmitter {
 
   async waitSaving () {
     await this.saveNow()
+    // changes that came during that save
+    if (this.savingQueue.size > 0) await this.saveNow()
   }
 
   stopSaving () {
